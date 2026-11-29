@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -35,7 +36,9 @@ IN_STOCK_PHRASES = [
 
 def title_from_url(url):
     parts = [p for p in urlparse(url).path.split("/") if p]
-    if len(parts) >= 2 and parts[-1] == "product-detail":
+    if len(parts) >= 3 and parts[-1] == "product-detail" and parts[-2].isdigit():
+        slug = parts[-3]
+    elif len(parts) >= 2 and parts[-1] == "product-detail":
         slug = parts[-2]
     elif parts:
         slug = parts[-1]
@@ -72,10 +75,15 @@ def fetch_listing_urls():
     return found
 
 
-def check_product_status(url):
+def inspect_product(url):
     resp = requests.get(url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
+
+    image_url = None
+    og_img = soup.find("meta", property="og:image")
+    if og_img and og_img.get("content"):
+        image_url = urljoin(url, og_img["content"].strip())
 
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
@@ -83,20 +91,41 @@ def check_product_status(url):
     visible_text = " ".join(soup.get_text(" ", strip=True).lower().split())
 
     if any(phrase in visible_text for phrase in OUT_OF_STOCK_PHRASES):
-        return "out_of_stock"
-    if any(phrase in visible_text for phrase in IN_STOCK_PHRASES):
-        return "in_stock"
-    return "out_of_stock"
+        status = "out_of_stock"
+    elif any(phrase in visible_text for phrase in IN_STOCK_PHRASES):
+        status = "in_stock"
+    else:
+        status = "out_of_stock"
+
+    return status, image_url
 
 
-def send_telegram(message):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {
+def send_car_alert(badge, title, product_url, image_url=None):
+    safe_badge = html.escape(badge)
+    safe_title = html.escape(title)
+    safe_url = html.escape(product_url, quote=True)
+    caption = f'<b>{safe_badge}</b>\n<a href="{safe_url}">{safe_title}</a>'
+
+    if image_url:
+        photo_api = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+        photo_payload = {
+            "chat_id": CHAT_ID,
+            "photo": image_url,
+            "caption": caption,
+            "parse_mode": "HTML",
+        }
+        r = requests.post(photo_api, json=photo_payload, timeout=15)
+        if r.ok:
+            return
+
+    msg_api = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    msg_payload = {
         "chat_id": CHAT_ID,
-        "text": message,
+        "text": f"<b>{safe_badge}</b>\n{safe_title}\n{product_url}",
+        "parse_mode": "HTML",
         "disable_web_page_preview": False,
     }
-    r = requests.post(url, json=payload, timeout=15)
+    r = requests.post(msg_api, json=msg_payload, timeout=15)
     r.raise_for_status()
 
 
@@ -105,43 +134,47 @@ def main():
     listings = fetch_listing_urls()
 
     urls_to_check = list(listings.keys())[:320]
-    current_statuses = {}
+    current_info = {}
 
     for url in urls_to_check:
         try:
-            current_statuses[url] = check_product_status(url)
+            status, image_url = inspect_product(url)
+            current_info[url] = (status, image_url)
             time.sleep(0.3)
         except requests.RequestException:
             if url in state:
-                current_statuses[url] = state[url]["status"]
+                current_info[url] = (state[url]["status"], None)
 
-    if not state and current_statuses:
-        for url, status in current_statuses.items():
+    if not state and current_info:
+        for url, (status, _) in current_info.items():
             state[url] = {"title": listings[url], "status": status}
         save_state(state)
         print(f"First run: saved baseline status for {len(state)} items.")
         return
 
     alerts = []
-    for url, new_status in current_statuses.items():
-        title = listings.get(url, state.get(url, {}).get("title", title_from_url(url)))
+    for url, (new_status, image_url) in current_info.items():
+        title = listings.get(url, title_from_url(url))
         prev_status = state.get(url, {}).get("status")
 
         if prev_status is None:
-            alerts.append(f"🆕 *New Listing ({new_status.replace('_', ' ').title()}):* {title}\n{url}")
+            alerts.append((f"🆕 New Listing ({new_status.replace('_', ' ').title()})", title, url, image_url))
         elif prev_status != new_status:
             if new_status == "in_stock":
-                alerts.append(f"✅ *Back in Stock:* {title}\n{url}")
+                alerts.append(("✅ Back in Stock", title, url, image_url))
             elif new_status == "out_of_stock":
-                alerts.append(f"❌ *Out of Stock:* {title}\n{url}")
+                alerts.append(("❌ Out of Stock", title, url, image_url))
 
         state[url] = {"title": title, "status": new_status}
 
     save_state(state)
 
     if alerts:
-        send_telegram("\n\n".join(alerts[:15]))
-        print(f"Sent {len(alerts)} stock alerts.")
+        # Cap at 15 individual alerts per run to avoid Telegram rate limits
+        for badge, title, url, image_url in alerts[:15]:
+            send_car_alert(badge, title, url, image_url)
+            time.sleep(0.4)
+        print(f"Sent {len(alerts[:15])} individual car alerts.")
     else:
         print("No stock status changes detected.")
 
