@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: track-hotwheels
+  cancel-in-progress: false
+
 jobs:
   check-stock:
     runs-on: ubuntu-latest
@@ -34,5 +38,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add stock_state.json
-          git diff --staged --quiet || git commit -m "Update seen items"
+          git diff --staged --quiet || git commit -m "Update stock state"
+          git pull --rebase origin main
           git push
