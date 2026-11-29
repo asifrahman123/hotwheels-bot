@@ -83,7 +83,7 @@ def main():
     listings = fetch_listing_urls()
 
     # Cap product page checks per run so GitHub Actions stays fast and polite
-    urls_to_check = list(listings.keys())[:40]
+    urls_to_check = list(listings.keys())[:320]
     current_statuses = {}
 
     for url in urls_to_check:
