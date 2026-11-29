@@ -1,11 +1,12 @@
 import json
 import os
+import time
 from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
 FIRSTCRY_URL = "https://www.firstcry.com/hot-wheels/0/0/113"
-SEEN_FILE = "seen_items.json"
+STATE_FILE = "stock_state.json"
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -19,20 +20,27 @@ HEADERS = {
     "Accept-Language": "en-IN,en;q=0.9",
 }
 
-
-def load_seen():
-    if not os.path.exists(SEEN_FILE):
-        return set()
-    with open(SEEN_FILE, "r", encoding="utf-8") as f:
-        return set(json.load(f))
-
-
-def save_seen(seen_set):
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(list(seen_set)), f, indent=2)
+OUT_OF_STOCK_PHRASES = [
+    "out of stock",
+    "currently out of stock",
+    "sold out",
+    "notify me",
+]
 
 
-def fetch_hotwheels():
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return {}
+    with open(STATE_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_state(state_dict):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state_dict, f, indent=2, sort_keys=True)
+
+
+def fetch_listing_urls():
     resp = requests.get(FIRSTCRY_URL, headers=HEADERS, timeout=20)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
@@ -48,6 +56,17 @@ def fetch_hotwheels():
     return found
 
 
+def check_product_status(url):
+    resp = requests.get(url, headers=HEADERS, timeout=20)
+    resp.raise_for_status()
+    page_text = " ".join(resp.text.lower().split())
+
+    for phrase in OUT_OF_STOCK_PHRASES:
+        if phrase in page_text:
+            return "out_of_stock"
+    return "in_stock"
+
+
 def send_telegram(message):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     payload = {
@@ -60,26 +79,51 @@ def send_telegram(message):
 
 
 def main():
-    seen = load_seen()
-    current_items = fetch_hotwheels()
+    state = load_state()
+    listings = fetch_listing_urls()
 
-    if not seen and current_items:
-        save_seen(set(current_items.keys()))
-        print(f"First run: saved {len(current_items)} existing items.")
+    # Cap product page checks per run so GitHub Actions stays fast and polite
+    urls_to_check = list(listings.keys())[:40]
+    current_statuses = {}
+
+    for url in urls_to_check:
+        try:
+            current_statuses[url] = check_product_status(url)
+            time.sleep(0.5)
+        except requests.RequestException:
+            if url in state:
+                current_statuses[url] = state[url]["status"]
+
+    # Baseline on first run
+    if not state and current_statuses:
+        for url, status in current_statuses.items():
+            state[url] = {"title": listings[url], "status": status}
+        save_state(state)
+        print(f"First run: saved baseline status for {len(state)} items.")
         return
 
-    new_items = {url: title for url, title in current_items.items() if url not in seen}
+    alerts = []
+    for url, new_status in current_statuses.items():
+        title = listings.get(url, state.get(url, {}).get("title", "Hot Wheels Item"))
+        prev_status = state.get(url, {}).get("status")
 
-    if new_items:
-        lines = ["🚗 New Hot Wheels on FirstCry!"]
-        for url, title in list(new_items.items())[:15]:
-            lines.append(f"• {title}\n{url}")
-        send_telegram("\n\n".join(lines))
-        seen.update(new_items.keys())
-        save_seen(seen)
-        print(f"Sent alert for {len(new_items)} new items.")
+        if prev_status is None:
+            alerts.append(f"🆕 *New Listing ({new_status.replace('_', ' ').title()}):* {title}\n{url}")
+        elif prev_status != new_status:
+            if new_status == "in_stock":
+                alerts.append(f"✅ *Back in Stock:* {title}\n{url}")
+            elif new_status == "out_of_stock":
+                alerts.append(f"❌ *Out of Stock:* {title}\n{url}")
+
+        state[url] = {"title": title, "status": new_status}
+
+    save_state(state)
+
+    if alerts:
+        send_telegram("\n\n".join(alerts[:15]))
+        print(f"Sent {len(alerts)} stock alerts.")
     else:
-        print("No new items found.")
+        print("No stock status changes detected.")
 
 
 if __name__ == "__main__":
