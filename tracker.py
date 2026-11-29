@@ -1,7 +1,8 @@
 import json
 import os
+import re
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
@@ -21,11 +22,27 @@ HEADERS = {
 }
 
 OUT_OF_STOCK_PHRASES = [
-    "out of stock",
     "currently out of stock",
+    "this product is out of stock",
     "sold out",
-    "notify me",
 ]
+
+IN_STOCK_PHRASES = [
+    "add to cart",
+    "buy now",
+]
+
+
+def title_from_url(url):
+    parts = [p for p in urlparse(url).path.split("/") if p]
+    if len(parts) >= 2 and parts[-1] == "product-detail":
+        slug = parts[-2]
+    elif parts:
+        slug = parts[-1]
+    else:
+        return "Hot Wheels Item"
+    slug = re.sub(r"-\d+$", "", slug)
+    return slug.replace("-", " ").title()
 
 
 def load_state():
@@ -48,23 +65,28 @@ def fetch_listing_urls():
     found = {}
     for a in soup.find_all("a", href=True):
         href = a["href"]
-        title = " ".join(a.get_text(" ", strip=True).split())
-        if "hot-wheels" in href.lower() and len(title) > 4:
+        if "hot-wheels" in href.lower():
             full_url = urljoin("https://www.firstcry.com", href.split("?")[0])
             if full_url not in found and "/hot-wheels/0/0/113" not in full_url:
-                found[full_url] = title
+                found[full_url] = title_from_url(full_url)
     return found
 
 
 def check_product_status(url):
     resp = requests.get(url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
-    page_text = " ".join(resp.text.lower().split())
+    soup = BeautifulSoup(resp.text, "html.parser")
 
-    for phrase in OUT_OF_STOCK_PHRASES:
-        if phrase in page_text:
-            return "out_of_stock"
-    return "in_stock"
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+
+    visible_text = " ".join(soup.get_text(" ", strip=True).lower().split())
+
+    if any(phrase in visible_text for phrase in OUT_OF_STOCK_PHRASES):
+        return "out_of_stock"
+    if any(phrase in visible_text for phrase in IN_STOCK_PHRASES):
+        return "in_stock"
+    return "out_of_stock"
 
 
 def send_telegram(message):
@@ -82,19 +104,17 @@ def main():
     state = load_state()
     listings = fetch_listing_urls()
 
-    # Cap product page checks per run so GitHub Actions stays fast and polite
     urls_to_check = list(listings.keys())[:320]
     current_statuses = {}
 
     for url in urls_to_check:
         try:
             current_statuses[url] = check_product_status(url)
-            time.sleep(0.5)
+            time.sleep(0.3)
         except requests.RequestException:
             if url in state:
                 current_statuses[url] = state[url]["status"]
 
-    # Baseline on first run
     if not state and current_statuses:
         for url, status in current_statuses.items():
             state[url] = {"title": listings[url], "status": status}
@@ -104,7 +124,7 @@ def main():
 
     alerts = []
     for url, new_status in current_statuses.items():
-        title = listings.get(url, state.get(url, {}).get("title", "Hot Wheels Item"))
+        title = listings.get(url, state.get(url, {}).get("title", title_from_url(url)))
         prev_status = state.get(url, {}).get("status")
 
         if prev_status is None:
