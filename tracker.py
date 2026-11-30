@@ -9,9 +9,11 @@ from bs4 import BeautifulSoup
 
 FIRSTCRY_URL = "https://www.firstcry.com/hot-wheels/0/0/113"
 STATE_FILE = "stock_state.json"
+DEFAULT_PINCODE = "783380"
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+PINCODE = os.environ.get("FIRSTCRY_PINCODE", DEFAULT_PINCODE).strip() or DEFAULT_PINCODE
 
 HEADERS = {
     "User-Agent": (
@@ -75,10 +77,64 @@ def fetch_listing_urls():
     return found
 
 
+def extract_pricing_and_stock(visible_text, raw_html):
+    prices = [
+        float(m.replace(",", ""))
+        for m in re.findall(r"(?:₹|rs\.?\s*)(\d[\d,]*(?:\.\d{1,2})?)", visible_text)
+    ]
+    price_str = None
+    if prices:
+        sale_price = prices[0]
+        mrp_candidates = [p for p in prices[1:] if p > sale_price]
+        sale_fmt = f"{sale_price:g}"
+        if mrp_candidates:
+            mrp_fmt = f"{max(mrp_candidates):g}"
+            price_str = f"₹{sale_fmt} (MRP ₹{mrp_fmt})"
+        else:
+            price_str = f"₹{sale_fmt}"
+
+    qty_num = None
+    qty_match = re.search(r"\b(\d{1,4})\s+(?:available|left|in stock)\b", visible_text)
+    if qty_match:
+        qty_num = int(qty_match.group(1))
+    else:
+        json_qty = re.search(r'"(?:stock|qty|quantity|avail_qty)"\s*:\s*(\d+)', raw_html.lower())
+        if json_qty:
+            val = int(json_qty.group(1))
+            if 0 <= val <= 5000:
+                qty_num = val
+
+    qty_str = f"{qty_num} available" if qty_num is not None else None
+
+    delivery_str = None
+    if PINCODE and PINCODE in visible_text:
+        deliv_match = re.search(
+            rf"{re.escape(PINCODE)}[^.!?\n]{{0,90}}(?:delivery|get it|tomorrow|day|available)",
+            visible_text,
+        )
+        if deliv_match:
+            delivery_str = f"🚚 {deliv_match.group(0).strip()}"
+
+    return price_str, qty_num, qty_str, delivery_str
+
+
+def build_badge(event_type, qty_num):
+    if event_type == "new":
+        if qty_num is not None and qty_num <= 2:
+            return "⚠️ ONLY 1 LEFT · NEW LISTING" if qty_num == 1 else f"⚠️ ONLY {qty_num} LEFT · NEW LISTING"
+        return "🆕 NEW LISTING (IN STOCK)"
+    if event_type == "back_in_stock":
+        if qty_num is not None and qty_num <= 2:
+            return "⚠️ ONLY 1 LEFT · GRAB IT FAST" if qty_num == 1 else f"⚠️ ONLY {qty_num} LEFT · GRAB IT FAST"
+        return "🟢 BACK IN STOCK"
+    return "❌ OUT OF STOCK"
+
+
 def inspect_product(url):
     resp = requests.get(url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
+    raw_html = resp.text
+    soup = BeautifulSoup(raw_html, "html.parser")
 
     image_url = None
     og_img = soup.find("meta", property="og:image")
@@ -89,22 +145,41 @@ def inspect_product(url):
         tag.decompose()
 
     visible_text = " ".join(soup.get_text(" ", strip=True).lower().split())
+    price_str, qty_num, qty_str, delivery_str = extract_pricing_and_stock(visible_text, raw_html)
 
-    if any(phrase in visible_text for phrase in OUT_OF_STOCK_PHRASES):
+    if any(phrase in visible_text for phrase in OUT_OF_STOCK_PHRASES) or qty_num == 0:
         status = "out_of_stock"
-    elif any(phrase in visible_text for phrase in IN_STOCK_PHRASES):
+    elif any(phrase in visible_text for phrase in IN_STOCK_PHRASES) or (qty_num and qty_num > 0):
         status = "in_stock"
     else:
         status = "out_of_stock"
 
-    return status, image_url
+    details = {
+        "price": price_str,
+        "qty_num": qty_num,
+        "qty_str": qty_str,
+        "delivery": delivery_str,
+    }
+    return status, image_url, details
 
 
-def send_car_alert(badge, title, product_url, image_url=None):
+def send_car_alert(badge, title, product_url, image_url=None, details=None):
+    details = details or {}
     safe_badge = html.escape(badge)
     safe_title = html.escape(title)
     safe_url = html.escape(product_url, quote=True)
-    caption = f'<b>{safe_badge}</b>\n<a href="{safe_url}">{safe_title}</a>'
+
+    lines = [f"<b>{safe_badge}</b>", f"<b>{safe_title}</b>"]
+
+    price_qty = [x for x in [details.get("price"), details.get("qty_str")] if x]
+    if price_qty:
+        lines.append(html.escape(" · ".join(price_qty)))
+
+    if details.get("delivery"):
+        lines.append(html.escape(details["delivery"]))
+
+    lines.append(f'<a href="{safe_url}">View on FirstCry</a>')
+    caption = "\n".join(lines)
 
     if image_url:
         photo_api = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
@@ -121,7 +196,7 @@ def send_car_alert(badge, title, product_url, image_url=None):
     msg_api = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     msg_payload = {
         "chat_id": CHAT_ID,
-        "text": f"<b>{safe_badge}</b>\n{safe_title}\n{product_url}",
+        "text": f"{caption}\n{product_url}",
         "parse_mode": "HTML",
         "disable_web_page_preview": False,
     }
@@ -138,41 +213,43 @@ def main():
 
     for url in urls_to_check:
         try:
-            status, image_url = inspect_product(url)
-            current_info[url] = (status, image_url)
+            status, image_url, details = inspect_product(url)
+            current_info[url] = (status, image_url, details)
             time.sleep(0.3)
         except requests.RequestException:
             if url in state:
-                current_info[url] = (state[url]["status"], None)
+                current_info[url] = (state[url]["status"], None, {})
 
     if not state and current_info:
-        for url, (status, _) in current_info.items():
+        for url, (status, _, _) in current_info.items():
             state[url] = {"title": listings[url], "status": status}
         save_state(state)
         print(f"First run: saved baseline status for {len(state)} items.")
         return
 
     alerts = []
-    for url, (new_status, image_url) in current_info.items():
+    for url, (new_status, image_url, details) in current_info.items():
         title = listings.get(url, title_from_url(url))
         prev_status = state.get(url, {}).get("status")
 
-        if prev_status is None:
-            alerts.append((f"🆕 New Listing ({new_status.replace('_', ' ').title()})", title, url, image_url))
+        if prev_status is None and new_status == "in_stock":
+            badge = build_badge("new", details.get("qty_num"))
+            alerts.append((badge, title, url, image_url, details))
         elif prev_status != new_status:
             if new_status == "in_stock":
-                alerts.append(("✅ Back in Stock", title, url, image_url))
+                badge = build_badge("back_in_stock", details.get("qty_num"))
+                alerts.append((badge, title, url, image_url, details))
             elif new_status == "out_of_stock":
-                alerts.append(("❌ Out of Stock", title, url, image_url))
+                badge = build_badge("out_of_stock", details.get("qty_num"))
+                alerts.append((badge, title, url, image_url, details))
 
         state[url] = {"title": title, "status": new_status}
 
     save_state(state)
 
     if alerts:
-        # Cap at 15 individual alerts per run to avoid Telegram rate limits
-        for badge, title, url, image_url in alerts[:15]:
-            send_car_alert(badge, title, url, image_url)
+        for badge, title, url, image_url, details in alerts[:15]:
+            send_car_alert(badge, title, url, image_url, details)
             time.sleep(0.4)
         print(f"Sent {len(alerts[:15])} individual car alerts.")
     else:
