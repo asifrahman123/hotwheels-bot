@@ -10,6 +10,7 @@ from bs4 import BeautifulSoup
 FIRSTCRY_URL = "https://www.firstcry.com/hot-wheels/0/0/113"
 STATE_FILE = "stock_state.json"
 DEFAULT_PINCODE = "783380"
+MAX_PAGES = 10
 
 WATCHLIST_KEYWORDS = [
     "porsche",
@@ -76,18 +77,35 @@ def save_state(state_dict):
         json.dump(state_dict, f, indent=2, sort_keys=True)
 
 
-def fetch_listing_urls():
-    resp = requests.get(FIRSTCRY_URL, headers=HEADERS, timeout=20)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-
+def fetch_listing_urls(max_pages=MAX_PAGES):
     found = {}
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if "hot-wheels" in href.lower():
-            full_url = urljoin("https://www.firstcry.com", href.split("?")[0])
-            if full_url not in found and "/hot-wheels/0/0/113" not in full_url:
-                found[full_url] = title_from_url(full_url)
+    for page in range(1, max_pages + 1):
+        page_url = FIRSTCRY_URL if page == 1 else f"{FIRSTCRY_URL}?page={page}"
+        try:
+            resp = requests.get(page_url, headers=HEADERS, timeout=20)
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            print(f"Stopped pagination at page {page}: {exc}")
+            break
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        new_on_page = 0
+
+        for a in soup.find_all("a", href=True):
+            href = a["href"]
+            if "hot-wheels" in href.lower():
+                full_url = urljoin("https://www.firstcry.com", href.split("?")[0])
+                if full_url not in found and "/hot-wheels/0/0/113" not in full_url:
+                    found[full_url] = title_from_url(full_url)
+                    new_on_page += 1
+
+        print(f"Page {page}: found {new_on_page} new product links (total {len(found)}).")
+
+        if page > 1 and new_on_page == 0:
+            break
+
+        time.sleep(0.4)
+
     return found
 
 
@@ -220,13 +238,13 @@ def send_car_alert(badge, title, product_url, image_url=None, details=None):
 
 def main():
     state = load_state()
-    listings = fetch_listing_urls()
+    listings = fetch_listing_urls(max_pages=MAX_PAGES)
 
     filtered_urls = [
         url for url, title in listings.items() if matches_watchlist(title, url)
     ]
     urls_to_check = filtered_urls[:320]
-    print(f"Matched {len(urls_to_check)} watchlist items out of {len(listings)} listings.")
+    print(f"Matched {len(urls_to_check)} watchlist items out of {len(listings)} total listings.")
 
     current_info = {}
 
