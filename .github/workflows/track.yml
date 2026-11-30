@@ -2,18 +2,18 @@ name: Track FirstCry Hot Wheels
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: firstcry-hotwheels-tracker
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
-concurrency:
-  group: track-hotwheels
-  cancel-in-progress: false
-
 jobs:
-  check-stock:
+  track:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,19 +25,21 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install requests beautifulsoup4
 
       - name: Run tracker script
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FIRSTCRY_PINCODE: "783380"
         run: python tracker.py
 
-      - name: Save memory
+      - name: Commit updated state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add stock_state.json
-          git diff --staged --quiet || git commit -m "Update stock state"
-          git pull --rebase origin main
-          git push
+          if ! git diff --staged --quiet; then
+            git commit -m "Update Hot Wheels stock state"
+            git push
+          fi
