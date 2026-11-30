@@ -11,6 +11,15 @@ FIRSTCRY_URL = "https://www.firstcry.com/hot-wheels/0/0/113"
 STATE_FILE = "stock_state.json"
 DEFAULT_PINCODE = "783380"
 
+WATCHLIST_KEYWORDS = [
+    "porsche",
+    "nissan",
+    "skyline",
+    "lincoln continental",
+    "ferrari",
+    "bmw",
+]
+
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 PINCODE = os.environ.get("FIRSTCRY_PINCODE", DEFAULT_PINCODE).strip() or DEFAULT_PINCODE
@@ -48,6 +57,11 @@ def title_from_url(url):
         return "Hot Wheels Item"
     slug = re.sub(r"-\d+$", "", slug)
     return slug.replace("-", " ").title()
+
+
+def matches_watchlist(title, url):
+    haystack = f"{title} {url}".lower().replace("-", " ")
+    return any(kw.lower() in haystack for kw in WATCHLIST_KEYWORDS)
 
 
 def load_state():
@@ -208,7 +222,12 @@ def main():
     state = load_state()
     listings = fetch_listing_urls()
 
-    urls_to_check = list(listings.keys())[:320]
+    filtered_urls = [
+        url for url, title in listings.items() if matches_watchlist(title, url)
+    ]
+    urls_to_check = filtered_urls[:320]
+    print(f"Matched {len(urls_to_check)} watchlist items out of {len(listings)} listings.")
+
     current_info = {}
 
     for url in urls_to_check:
@@ -224,7 +243,7 @@ def main():
         for url, (status, _, _) in current_info.items():
             state[url] = {"title": listings[url], "status": status}
         save_state(state)
-        print(f"First run: saved baseline status for {len(state)} items.")
+        print(f"First run: saved baseline status for {len(state)} watchlist items.")
         return
 
     alerts = []
@@ -253,7 +272,7 @@ def main():
             time.sleep(0.4)
         print(f"Sent {len(alerts[:15])} individual car alerts.")
     else:
-        print("No stock status changes detected.")
+        print("No stock status changes detected for watchlist items.")
 
 
 if __name__ == "__main__":
