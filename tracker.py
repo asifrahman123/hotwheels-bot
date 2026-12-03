@@ -146,12 +146,12 @@ def build_badge(event_type, qty_num):
             return "⚠️ ONLY 1 LEFT · NEW LISTING" if qty_num == 1 else f"⚠️ ONLY {qty_num} LEFT · NEW LISTING"
         return "🆕 NEW LISTING (IN STOCK)"
     if event_type == "new_oos":
-        return "🆕 NEW LISTING · ❌ OUT OF STOCK"
+        return "🆕 NEW LISTING · ❌ PAGE SAYS OUT OF STOCK"
     if event_type == "back_in_stock":
         if qty_num is not None and qty_num <= 2:
             return "⚠️ ONLY 1 LEFT · GRAB IT FAST" if qty_num == 1 else f"⚠️ ONLY {qty_num} LEFT · GRAB IT FAST"
         return "🟢 BACK IN STOCK"
-    return "❌ OUT OF STOCK"
+    return "❌ PAGE SAYS OUT OF STOCK (CHECK SHORTLIST / CART)"
 
 
 def inspect_product(page, url):
@@ -183,6 +183,7 @@ def inspect_product(page, url):
         "qty_num": qty_num,
         "qty_str": qty_str,
         "delivery": delivery_str,
+        "status": status,
     }
     return status, image_url, details
 
@@ -201,6 +202,11 @@ def send_car_alert(badge, title, product_url, image_url=None, details=None):
 
     if details.get("delivery"):
         lines.append(html.escape(details["delivery"]))
+
+    if details.get("status") == "out_of_stock":
+        lines.append(
+            html.escape(f"💡 Tip: Try Shortlist / Add to Cart for pincode {PINCODE} even if page shows OOS.")
+        )
 
     lines.append(f'<a href="{safe_url}">View on FirstCry</a>')
     caption = "\n".join(lines)
@@ -258,7 +264,7 @@ def main():
             except Exception as exc:
                 print(f"Failed inspecting {url}: {exc}")
                 if url in state:
-                    current_info[url] = (state[url]["status"], None, {})
+                    current_info[url] = (state[url]["status"], None, {"status": state[url]["status"]})
 
         browser.close()
 
