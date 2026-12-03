@@ -203,4 +203,132 @@ def inspect_product(page, url, fallback_title):
         "qty_num": qty_num,
         "qty_str": qty_str,
         "delivery": delivery_str,
-        "status": status
+        "status": status,
+    }
+    return status, image_url, details
+
+
+def send_telegram_alert(badge, title, product_url, image_url=None, details=None):
+    details = details or {}
+    safe_badge = html.escape(badge)
+    safe_title = html.escape(title)
+    safe_url = html.escape(product_url, quote=True)
+
+    lines = [f"<b>{safe_badge}</b>", f"<b>{safe_title}</b>"]
+
+    meta = [x for x in [details.get("price"), details.get("qty_str")] if x]
+    if meta:
+        lines.append(html.escape(" · ".join(meta)))
+
+    if details.get("delivery"):
+        lines.append(html.escape(details["delivery"]))
+
+    if details.get("status") != "in_stock":
+        lines.append(
+            html.escape(f"Check Shortlist / Add to Cart on FirstCry for pincode {PINCODE} in case item is deliverable.")
+        )
+
+    lines.append(f'<a href="{safe_url}">Open Product on FirstCry</a>')
+    caption = "\n".join(lines)[:1020]
+
+    if image_url:
+        r = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+            json={
+                "chat_id": CHAT_ID,
+                "photo": image_url,
+                "caption": caption,
+                "parse_mode": "HTML",
+            },
+            timeout=15,
+        )
+        try:
+            payload = r.json()
+        except ValueError:
+            payload = {"ok": False, "description": r.text}
+        if r.ok and payload.get("ok"):
+            print(f"Sent photo alert: {title}")
+            return
+        print(f"Photo send failed ({payload.get('description')}); sending text message.")
+
+    r = requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        json={
+            "chat_id": CHAT_ID,
+            "text": f"{caption}\n{product_url}"[:4090],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": False,
+        },
+        timeout=15,
+    )
+    try:
+        payload = r.json()
+    except ValueError:
+        payload = {"ok": False, "description": r.text}
+    if not (r.ok and payload.get("ok")):
+        raise RuntimeError(f"Telegram API error: {payload.get('description')}")
+    print(f"Sent text alert: {title}")
+
+
+def main():
+    state = load_state()
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+            locale="en-IN",
+        )
+        page = context.new_page()
+        candidates = collect_candidate_urls(page)
+        print(f"Total unique watchlist candidates: {len(candidates)}")
+
+        results = {}
+        for url, fallback_title in candidates.items():
+            try:
+                status, image_url, details = inspect_product(page, url, fallback_title)
+                results[url] = (status, image_url, details)
+            except Exception as exc:
+                print(f"Error inspecting {url}: {exc}")
+                if url in state:
+                    results[url] = (
+                        state[url].get("status", "out_of_stock"),
+                        None,
+                        {"title": state[url].get("title", fallback_title), "status": state[url].get("status", "out_of_stock")},
+                    )
+
+        browser.close()
+
+    alerts = []
+    for url, (new_status, image_url, details) in results.items():
+        title = details.get("title") or candidates.get(url) or title_from_url(url)
+        prev_status = state.get(url, {}).get("status")
+        is_new = url not in state
+
+        if is_new:
+            badge = "🆕 NEW LISTING · IN STOCK" if new_status == "in_stock" else "🆕 NEW LISTING · OUT OF STOCK"
+            alerts.append((badge, title, url, image_url, details))
+        elif prev_status != new_status:
+            badge = "🟢 BACK IN STOCK" if new_status == "in_stock" else "🔴 WENT OUT OF STOCK"
+            alerts.append((badge, title, url, image_url, details))
+        elif ALERT_ALL_MATCHES:
+            badge = "🟢 IN STOCK" if new_status == "in_stock" else "⚪ OUT OF STOCK"
+            alerts.append((badge, title, url, image_url, details))
+
+        state[url] = {"title": title, "status": new_status}
+
+    save_state(state)
+
+    for badge, title, url, image_url, details in alerts[:MAX_ALERTS_PER_RUN]:
+        send_telegram_alert(badge, title, url, image_url, details)
+        time.sleep(1.1)
+
+    print(f"Done. Alerts sent: {min(len(alerts), MAX_ALERTS_PER_RUN)} / {len(alerts)}.")
+
+
+if __name__ == "__main__":
+    main()
