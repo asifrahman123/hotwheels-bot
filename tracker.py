@@ -4,13 +4,14 @@ import os
 import re
 import time
 from urllib.parse import urljoin, urlparse
-import requests
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
+import requests
 
 FIRSTCRY_URL = "https://www.firstcry.com/hot-wheels/0/0/113"
 STATE_FILE = "stock_state.json"
 DEFAULT_PINCODE = "783380"
-MAX_PAGES = 10
+MAX_PAGES = 6
 
 WATCHLIST_KEYWORDS = [
     "porsche",
@@ -24,15 +25,6 @@ WATCHLIST_KEYWORDS = [
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 PINCODE = os.environ.get("FIRSTCRY_PINCODE", DEFAULT_PINCODE).strip() or DEFAULT_PINCODE
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "en-IN,en;q=0.9",
-}
 
 OUT_OF_STOCK_PHRASES = [
     "currently out of stock",
@@ -77,18 +69,19 @@ def save_state(state_dict):
         json.dump(state_dict, f, indent=2, sort_keys=True)
 
 
-def fetch_listing_urls(max_pages=MAX_PAGES):
+def fetch_listing_urls(page, max_pages=MAX_PAGES):
     found = {}
-    for page in range(1, max_pages + 1):
-        page_url = FIRSTCRY_URL if page == 1 else f"{FIRSTCRY_URL}?page={page}"
+    for p in range(1, max_pages + 1):
+        page_url = FIRSTCRY_URL if p == 1 else f"{FIRSTCRY_URL}?page={p}"
         try:
-            resp = requests.get(page_url, headers=HEADERS, timeout=20)
-            resp.raise_for_status()
-        except requests.RequestException as exc:
-            print(f"Stopped pagination at page {page}: {exc}")
+            page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(1500)
+            html_content = page.content()
+        except Exception as exc:
+            print(f"Stopped pagination at page {p}: {exc}")
             break
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        soup = BeautifulSoup(html_content, "html.parser")
         new_on_page = 0
 
         for a in soup.find_all("a", href=True):
@@ -99,12 +92,9 @@ def fetch_listing_urls(max_pages=MAX_PAGES):
                     found[full_url] = title_from_url(full_url)
                     new_on_page += 1
 
-        print(f"Page {page}: found {new_on_page} new product links (total {len(found)}).")
-
-        if page > 1 and new_on_page == 0:
+        print(f"Page {p}: found {new_on_page} new product links (total {len(found)}).")
+        if p > 1 and new_on_page == 0:
             break
-
-        time.sleep(0.4)
 
     return found
 
@@ -155,6 +145,8 @@ def build_badge(event_type, qty_num):
         if qty_num is not None and qty_num <= 2:
             return "⚠️ ONLY 1 LEFT · NEW LISTING" if qty_num == 1 else f"⚠️ ONLY {qty_num} LEFT · NEW LISTING"
         return "🆕 NEW LISTING (IN STOCK)"
+    if event_type == "new_oos":
+        return "🆕 NEW LISTING · ❌ OUT OF STOCK"
     if event_type == "back_in_stock":
         if qty_num is not None and qty_num <= 2:
             return "⚠️ ONLY 1 LEFT · GRAB IT FAST" if qty_num == 1 else f"⚠️ ONLY {qty_num} LEFT · GRAB IT FAST"
@@ -162,10 +154,10 @@ def build_badge(event_type, qty_num):
     return "❌ OUT OF STOCK"
 
 
-def inspect_product(url):
-    resp = requests.get(url, headers=HEADERS, timeout=20)
-    resp.raise_for_status()
-    raw_html = resp.text
+def inspect_product(page, url):
+    page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    page.wait_for_timeout(1500)
+    raw_html = page.content()
     soup = BeautifulSoup(raw_html, "html.parser")
 
     image_url = None
@@ -238,24 +230,37 @@ def send_car_alert(badge, title, product_url, image_url=None, details=None):
 
 def main():
     state = load_state()
-    listings = fetch_listing_urls(max_pages=MAX_PAGES)
 
-    filtered_urls = [
-        url for url, title in listings.items() if matches_watchlist(title, url)
-    ]
-    urls_to_check = filtered_urls[:320]
-    print(f"Matched {len(urls_to_check)} watchlist items out of {len(listings)} total listings.")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+            locale="en-IN",
+        )
+        page = context.new_page()
 
-    current_info = {}
+        listings = fetch_listing_urls(page, max_pages=MAX_PAGES)
+        filtered_urls = [
+            url for url, title in listings.items() if matches_watchlist(title, url)
+        ]
+        urls_to_check = filtered_urls[:100]
+        print(f"Matched {len(urls_to_check)} watchlist items out of {len(listings)} listings.")
 
-    for url in urls_to_check:
-        try:
-            status, image_url, details = inspect_product(url)
-            current_info[url] = (status, image_url, details)
-            time.sleep(0.3)
-        except requests.RequestException:
-            if url in state:
-                current_info[url] = (state[url]["status"], None, {})
+        current_info = {}
+        for url in urls_to_check:
+            try:
+                status, image_url, details = inspect_product(page, url)
+                current_info[url] = (status, image_url, details)
+            except Exception as exc:
+                print(f"Failed inspecting {url}: {exc}")
+                if url in state:
+                    current_info[url] = (state[url]["status"], None, {})
+
+        browser.close()
 
     if not state and current_info:
         for url, (status, _, _) in current_info.items():
@@ -269,8 +274,8 @@ def main():
         title = listings.get(url, title_from_url(url))
         prev_status = state.get(url, {}).get("status")
 
-        if prev_status is None and new_status == "in_stock":
-            badge = build_badge("new", details.get("qty_num"))
+        if prev_status is None:
+            badge = build_badge("new" if new_status == "in_stock" else "new_oos", details.get("qty_num"))
             alerts.append((badge, title, url, image_url, details))
         elif prev_status != new_status:
             if new_status == "in_stock":
