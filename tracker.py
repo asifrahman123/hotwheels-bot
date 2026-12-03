@@ -22,9 +22,10 @@ WATCHLIST_KEYWORDS = [
     "bmw",
 ]
 
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 PINCODE = os.environ.get("FIRSTCRY_PINCODE", DEFAULT_PINCODE).strip() or DEFAULT_PINCODE
+FORCE_TEST_ALERT = os.environ.get("FORCE_TEST_ALERT", "false").strip().lower() == "true"
 
 OUT_OF_STOCK_PHRASES = [
     "currently out of stock",
@@ -151,6 +152,8 @@ def build_badge(event_type, qty_num):
         if qty_num is not None and qty_num <= 2:
             return "⚠️ ONLY 1 LEFT · GRAB IT FAST" if qty_num == 1 else f"⚠️ ONLY {qty_num} LEFT · GRAB IT FAST"
         return "🟢 BACK IN STOCK"
+    if event_type == "test":
+        return "🧪 TEST ALERT"
     return "❌ PAGE SAYS OUT OF STOCK (CHECK SHORTLIST / CART)"
 
 
@@ -209,7 +212,7 @@ def send_car_alert(badge, title, product_url, image_url=None, details=None):
         )
 
     lines.append(f'<a href="{safe_url}">View on FirstCry</a>')
-    caption = "\n".join(lines)
+    caption = "\n".join(lines)[:1020]
 
     if image_url:
         photo_api = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
@@ -220,18 +223,30 @@ def send_car_alert(badge, title, product_url, image_url=None, details=None):
             "parse_mode": "HTML",
         }
         r = requests.post(photo_api, json=photo_payload, timeout=15)
-        if r.ok:
+        try:
+            data = r.json()
+        except ValueError:
+            data = {"ok": False, "description": r.text}
+        if r.ok and data.get("ok"):
+            print(f"Sent photo alert for: {title}")
             return
+        print(f"sendPhoto failed ({r.status_code}): {data.get('description')} — falling back to sendMessage")
 
     msg_api = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     msg_payload = {
         "chat_id": CHAT_ID,
-        "text": f"{caption}\n{product_url}",
+        "text": f"{caption}\n{product_url}"[:4090],
         "parse_mode": "HTML",
         "disable_web_page_preview": False,
     }
     r = requests.post(msg_api, json=msg_payload, timeout=15)
-    r.raise_for_status()
+    try:
+        data = r.json()
+    except ValueError:
+        data = {"ok": False, "description": r.text}
+    if not (r.ok and data.get("ok")):
+        raise RuntimeError(f"Telegram sendMessage failed ({r.status_code}): {data.get('description')}")
+    print(f"Sent text alert for: {title}")
 
 
 def main():
@@ -273,7 +288,8 @@ def main():
             state[url] = {"title": listings[url], "status": status}
         save_state(state)
         print(f"First run: saved baseline status for {len(state)} watchlist items.")
-        return
+        if not FORCE_TEST_ALERT:
+            return
 
     alerts = []
     for url, (new_status, image_url, details) in current_info.items():
@@ -295,10 +311,21 @@ def main():
 
     save_state(state)
 
+    if not alerts and FORCE_TEST_ALERT:
+        if current_info:
+            sample_url, (_, sample_img, sample_details) = next(iter(current_info.items()))
+            sample_title = listings.get(sample_url, title_from_url(sample_url))
+        else:
+            sample_url = FIRSTCRY_URL
+            sample_img = None
+            sample_details = {"status": "out_of_stock"}
+            sample_title = "FirstCry Hot Wheels Watchlist Test"
+        alerts.append((build_badge("test", None), sample_title, sample_url, sample_img, sample_details))
+
     if alerts:
         for badge, title, url, image_url, details in alerts[:15]:
             send_car_alert(badge, title, url, image_url, details)
-            time.sleep(0.4)
+            time.sleep(1.1)
         print(f"Sent {len(alerts[:15])} individual car alerts.")
     else:
         print("No stock status changes detected for watchlist items.")
