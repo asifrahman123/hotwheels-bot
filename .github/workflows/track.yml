@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
+    inputs:
+      force_test_alert:
+        description: "Send a test Telegram message even if no new items/changes (true/false)"
+        required: false
+        default: "false"
+        type: string
 
 concurrency:
   group: firstcry-hotwheels-tracker
@@ -38,6 +44,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FIRSTCRY_PINCODE: "783380"
+          FORCE_TEST_ALERT: ${{ inputs.force_test_alert }}
         run: python tracker.py
 
       - name: Commit updated state
