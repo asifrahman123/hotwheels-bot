@@ -3,15 +3,16 @@ import json
 import os
 import re
 import time
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote_plus, urljoin, urlparse
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 import requests
 
-FIRSTCRY_URL = "https://www.firstcry.com/hot-wheels/0/0/113"
+SEARCH_BASE_URL = "https://www.firstcry.com/search?q="
+FALLBACK_CATEGORY_URL = "https://www.firstcry.com/hot-wheels/0/0/113"
 STATE_FILE = "stock_state.json"
 DEFAULT_PINCODE = "783380"
-MAX_PAGES = 6
+MAX_ALERTS_PER_RUN = 20
 
 WATCHLIST_KEYWORDS = [
     "porsche",
@@ -25,12 +26,13 @@ WATCHLIST_KEYWORDS = [
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 PINCODE = os.environ.get("FIRSTCRY_PINCODE", DEFAULT_PINCODE).strip() or DEFAULT_PINCODE
-FORCE_TEST_ALERT = os.environ.get("FORCE_TEST_ALERT", "false").strip().lower() == "true"
+ALERT_ALL_MATCHES = os.environ.get("ALERT_ALL_MATCHES", "false").strip().lower() == "true"
 
 OUT_OF_STOCK_PHRASES = [
     "currently out of stock",
     "this product is out of stock",
     "sold out",
+    "notify me",
 ]
 
 IN_STOCK_PHRASES = [
@@ -53,6 +55,13 @@ def title_from_url(url):
     return slug.replace("-", " ").title()
 
 
+def is_hot_wheels_relevant(title, url):
+    text = f"{title} {url}".lower().replace("-", " ")
+    if "hot wheels" in text or "hotwheels" in text or "hot-wheels" in url.lower():
+        return True
+    return any(kw in text for kw in WATCHLIST_KEYWORDS)
+
+
 def matches_watchlist(title, url):
     haystack = f"{title} {url}".lower().replace("-", " ")
     return any(kw.lower() in haystack for kw in WATCHLIST_KEYWORDS)
@@ -70,37 +79,53 @@ def save_state(state_dict):
         json.dump(state_dict, f, indent=2, sort_keys=True)
 
 
-def fetch_listing_urls(page, max_pages=MAX_PAGES):
+def collect_candidate_urls(page):
     found = {}
-    for p in range(1, max_pages + 1):
-        page_url = FIRSTCRY_URL if p == 1 else f"{FIRSTCRY_URL}?page={p}"
+
+    for kw in WATCHLIST_KEYWORDS:
+        query = quote_plus(f"hot wheels {kw}")
+        search_url = f"{SEARCH_BASE_URL}{query}"
         try:
-            page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(1500)
-            html_content = page.content()
+            page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(2000)
+            soup = BeautifulSoup(page.content(), "html.parser")
+            added = 0
+            for a in soup.find_all("a", href=True):
+                href = a["href"]
+                full_url = urljoin("https://www.firstcry.com", href.split("?")[0])
+                if "/product-detail" in full_url or "hot-wheels" in full_url.lower():
+                    inferred_title = a.get_text(" ", strip=True) or title_from_url(full_url)
+                    if is_hot_wheels_relevant(inferred_title, full_url) and matches_watchlist(inferred_title, full_url):
+                        if full_url not in found:
+                            found[full_url] = inferred_title
+                            added += 1
+            print(f"Search '{kw}': found {added} matching product links.")
         except Exception as exc:
-            print(f"Stopped pagination at page {p}: {exc}")
-            break
+            print(f"Search error for '{kw}': {exc}")
 
-        soup = BeautifulSoup(html_content, "html.parser")
-        new_on_page = 0
-
+    # Also check main Hot Wheels page for any additional matching items
+    try:
+        page.goto(FALLBACK_CATEGORY_URL, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(2000)
+        soup = BeautifulSoup(page.content(), "html.parser")
+        cat_added = 0
         for a in soup.find_all("a", href=True):
             href = a["href"]
             if "hot-wheels" in href.lower():
                 full_url = urljoin("https://www.firstcry.com", href.split("?")[0])
                 if full_url not in found and "/hot-wheels/0/0/113" not in full_url:
-                    found[full_url] = title_from_url(full_url)
-                    new_on_page += 1
-
-        print(f"Page {p}: found {new_on_page} new product links (total {len(found)}).")
-        if p > 1 and new_on_page == 0:
-            break
+                    inferred_title = a.get_text(" ", strip=True) or title_from_url(full_url)
+                    if matches_watchlist(inferred_title, full_url):
+                        found[full_url] = inferred_title
+                        cat_added += 1
+        print(f"Category page: found {cat_added} additional matching links.")
+    except Exception as exc:
+        print(f"Category page error: {exc}")
 
     return found
 
 
-def extract_pricing_and_stock(visible_text, raw_html):
+def extract_details(visible_text, raw_html):
     prices = [
         float(m.replace(",", ""))
         for m in re.findall(r"(?:₹|rs\.?\s*)(\d[\d,]*(?:\.\d{1,2})?)", visible_text)
@@ -111,8 +136,7 @@ def extract_pricing_and_stock(visible_text, raw_html):
         mrp_candidates = [p for p in prices[1:] if p > sale_price]
         sale_fmt = f"{sale_price:g}"
         if mrp_candidates:
-            mrp_fmt = f"{max(mrp_candidates):g}"
-            price_str = f"₹{sale_fmt} (MRP ₹{mrp_fmt})"
+            price_str = f"₹{sale_fmt} (MRP ₹{max(mrp_candidates):g})"
         else:
             price_str = f"₹{sale_fmt}"
 
@@ -141,27 +165,16 @@ def extract_pricing_and_stock(visible_text, raw_html):
     return price_str, qty_num, qty_str, delivery_str
 
 
-def build_badge(event_type, qty_num):
-    if event_type == "new":
-        if qty_num is not None and qty_num <= 2:
-            return "⚠️ ONLY 1 LEFT · NEW LISTING" if qty_num == 1 else f"⚠️ ONLY {qty_num} LEFT · NEW LISTING"
-        return "🆕 NEW LISTING (IN STOCK)"
-    if event_type == "new_oos":
-        return "🆕 NEW LISTING · ❌ PAGE SAYS OUT OF STOCK"
-    if event_type == "back_in_stock":
-        if qty_num is not None and qty_num <= 2:
-            return "⚠️ ONLY 1 LEFT · GRAB IT FAST" if qty_num == 1 else f"⚠️ ONLY {qty_num} LEFT · GRAB IT FAST"
-        return "🟢 BACK IN STOCK"
-    if event_type == "test":
-        return "🧪 TEST ALERT"
-    return "❌ PAGE SAYS OUT OF STOCK (CHECK SHORTLIST / CART)"
-
-
-def inspect_product(page, url):
+def inspect_product(page, url, fallback_title):
     page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(2000)
     raw_html = page.content()
     soup = BeautifulSoup(raw_html, "html.parser")
+
+    heading = soup.find(["h1", "h2"])
+    title = heading.get_text(" ", strip=True) if heading else fallback_title
+    if not title or len(title) < 4:
+        title = title_from_url(url)
 
     image_url = None
     og_img = soup.find("meta", property="og:image")
@@ -172,164 +185,22 @@ def inspect_product(page, url):
         tag.decompose()
 
     visible_text = " ".join(soup.get_text(" ", strip=True).lower().split())
-    price_str, qty_num, qty_str, delivery_str = extract_pricing_and_stock(visible_text, raw_html)
+    price_str, qty_num, qty_str, delivery_str = extract_details(visible_text, raw_html)
 
-    if any(phrase in visible_text for phrase in OUT_OF_STOCK_PHRASES) or qty_num == 0:
-        status = "out_of_stock"
-    elif any(phrase in visible_text for phrase in IN_STOCK_PHRASES) or (qty_num and qty_num > 0):
+    has_oos = any(p in visible_text for p in OUT_OF_STOCK_PHRASES) or qty_num == 0
+    has_add_to_cart = any(p in visible_text for p in IN_STOCK_PHRASES) or (qty_num and qty_num > 0)
+
+    if has_add_to_cart and not has_oos:
         status = "in_stock"
-    else:
+    elif has_oos:
         status = "out_of_stock"
+    else:
+        status = "in_stock" if has_add_to_cart else "out_of_stock"
 
     details = {
+        "title": title,
         "price": price_str,
         "qty_num": qty_num,
         "qty_str": qty_str,
         "delivery": delivery_str,
-        "status": status,
-    }
-    return status, image_url, details
-
-
-def send_car_alert(badge, title, product_url, image_url=None, details=None):
-    details = details or {}
-    safe_badge = html.escape(badge)
-    safe_title = html.escape(title)
-    safe_url = html.escape(product_url, quote=True)
-
-    lines = [f"<b>{safe_badge}</b>", f"<b>{safe_title}</b>"]
-
-    price_qty = [x for x in [details.get("price"), details.get("qty_str")] if x]
-    if price_qty:
-        lines.append(html.escape(" · ".join(price_qty)))
-
-    if details.get("delivery"):
-        lines.append(html.escape(details["delivery"]))
-
-    if details.get("status") == "out_of_stock":
-        lines.append(
-            html.escape(f"💡 Tip: Try Shortlist / Add to Cart for pincode {PINCODE} even if page shows OOS.")
-        )
-
-    lines.append(f'<a href="{safe_url}">View on FirstCry</a>')
-    caption = "\n".join(lines)[:1020]
-
-    if image_url:
-        photo_api = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-        photo_payload = {
-            "chat_id": CHAT_ID,
-            "photo": image_url,
-            "caption": caption,
-            "parse_mode": "HTML",
-        }
-        r = requests.post(photo_api, json=photo_payload, timeout=15)
-        try:
-            data = r.json()
-        except ValueError:
-            data = {"ok": False, "description": r.text}
-        if r.ok and data.get("ok"):
-            print(f"Sent photo alert for: {title}")
-            return
-        print(f"sendPhoto failed ({r.status_code}): {data.get('description')} — falling back to sendMessage")
-
-    msg_api = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    msg_payload = {
-        "chat_id": CHAT_ID,
-        "text": f"{caption}\n{product_url}"[:4090],
-        "parse_mode": "HTML",
-        "disable_web_page_preview": False,
-    }
-    r = requests.post(msg_api, json=msg_payload, timeout=15)
-    try:
-        data = r.json()
-    except ValueError:
-        data = {"ok": False, "description": r.text}
-    if not (r.ok and data.get("ok")):
-        raise RuntimeError(f"Telegram sendMessage failed ({r.status_code}): {data.get('description')}")
-    print(f"Sent text alert for: {title}")
-
-
-def main():
-    state = load_state()
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            locale="en-IN",
-        )
-        page = context.new_page()
-
-        listings = fetch_listing_urls(page, max_pages=MAX_PAGES)
-        filtered_urls = [
-            url for url, title in listings.items() if matches_watchlist(title, url)
-        ]
-        urls_to_check = filtered_urls[:100]
-        print(f"Matched {len(urls_to_check)} watchlist items out of {len(listings)} listings.")
-
-        current_info = {}
-        for url in urls_to_check:
-            try:
-                status, image_url, details = inspect_product(page, url)
-                current_info[url] = (status, image_url, details)
-            except Exception as exc:
-                print(f"Failed inspecting {url}: {exc}")
-                if url in state:
-                    current_info[url] = (state[url]["status"], None, {"status": state[url]["status"]})
-
-        browser.close()
-
-    if not state and current_info:
-        for url, (status, _, _) in current_info.items():
-            state[url] = {"title": listings[url], "status": status}
-        save_state(state)
-        print(f"First run: saved baseline status for {len(state)} watchlist items.")
-        if not FORCE_TEST_ALERT:
-            return
-
-    alerts = []
-    for url, (new_status, image_url, details) in current_info.items():
-        title = listings.get(url, title_from_url(url))
-        prev_status = state.get(url, {}).get("status")
-
-        if prev_status is None:
-            badge = build_badge("new" if new_status == "in_stock" else "new_oos", details.get("qty_num"))
-            alerts.append((badge, title, url, image_url, details))
-        elif prev_status != new_status:
-            if new_status == "in_stock":
-                badge = build_badge("back_in_stock", details.get("qty_num"))
-                alerts.append((badge, title, url, image_url, details))
-            elif new_status == "out_of_stock":
-                badge = build_badge("out_of_stock", details.get("qty_num"))
-                alerts.append((badge, title, url, image_url, details))
-
-        state[url] = {"title": title, "status": new_status}
-
-    save_state(state)
-
-    if not alerts and FORCE_TEST_ALERT:
-        if current_info:
-            sample_url, (_, sample_img, sample_details) = next(iter(current_info.items()))
-            sample_title = listings.get(sample_url, title_from_url(sample_url))
-        else:
-            sample_url = FIRSTCRY_URL
-            sample_img = None
-            sample_details = {"status": "out_of_stock"}
-            sample_title = "FirstCry Hot Wheels Watchlist Test"
-        alerts.append((build_badge("test", None), sample_title, sample_url, sample_img, sample_details))
-
-    if alerts:
-        for badge, title, url, image_url, details in alerts[:15]:
-            send_car_alert(badge, title, url, image_url, details)
-            time.sleep(1.1)
-        print(f"Sent {len(alerts[:15])} individual car alerts.")
-    else:
-        print("No stock status changes detected for watchlist items.")
-
-
-if __name__ == "__main__":
-    main()
+        "status": status
