@@ -1,12 +1,12 @@
-name: Track FirstCry Hot Wheels (Playwright)
+name: FirstCry Hot Wheels Watchlist Tracker
 
 on:
   schedule:
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
-      force_test_alert:
-        description: "Send a test Telegram message even if no new items/changes (true/false)"
+      alert_all_matches:
+        description: "Send alerts for all matched watchlist items even if unchanged (true/false)"
         required: false
         default: "false"
         type: string
@@ -31,28 +31,28 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install Python dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install playwright requests beautifulsoup4
 
-      - name: Install Playwright Chromium and dependencies
+      - name: Install Chromium
         run: python -m playwright install --with-deps chromium
 
-      - name: Run Playwright tracker
+      - name: Run tracker
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FIRSTCRY_PINCODE: "783380"
-          FORCE_TEST_ALERT: ${{ inputs.force_test_alert }}
+          ALERT_ALL_MATCHES: ${{ inputs.alert_all_matches }}
         run: python tracker.py
 
-      - name: Commit updated state
+      - name: Save stock state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add stock_state.json
           if ! git diff --staged --quiet; then
-            git commit -m "Update Hot Wheels stock state"
+            git commit -m "Update stock_state.json"
             git push
           fi
